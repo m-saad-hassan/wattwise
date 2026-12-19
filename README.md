@@ -84,3 +84,4 @@ Python · Streamlit · LightGBM · pandas · NumPy · Plotly · OpenAI-compatibl
 | Member | Irum Badshah |
 | Member | Tanzila Javed |
 | Member | Aiman Badshah |
+| Member | Nida Amin |
