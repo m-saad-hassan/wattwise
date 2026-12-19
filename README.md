@@ -2,6 +2,8 @@
 
 **PakAngels Generative & Agentic AI Training, Cohort 12: Midterm Hackathon** · Category: Electrical / Smart Buildings
 
+**Live app:** https://wattwise-energy-copilot.streamlit.app
+
 WattWise turns raw smart-meter data into answers a facility manager can act on. An AI agent forecasts demand,
 detects energy waste, prices every problem in PKR and writes the action plan, all from a plain-language question such as
 *"Where are we wasting electricity and what should we fix first?"*
@@ -79,6 +81,6 @@ Python · Streamlit · LightGBM · pandas · NumPy · Plotly · OpenAI-compatibl
 | Role | Name |
 |---|---|
 | Team Lead | Muhammad Saad Hassan |
-| Member | _to add_ |
-| Member | _to add_ |
-| Member | _to add_ |
+| Member | Irum Badshah |
+| Member | Tanzila Javed |
+| Member | Aiman Badshah |
