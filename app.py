@@ -66,7 +66,7 @@ with st.sidebar:
 # ------------------------------------------------------------------ data
 @st.cache_data(show_spinner=False)
 def sample_data():
-    return generate_sample(days=120)
+    return generate_sample(days=120, end="2026-12-19")
 
 
 @st.cache_data(show_spinner=False)
