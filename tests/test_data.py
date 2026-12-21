@@ -81,3 +81,18 @@ def test_total_series_skips_hours_with_a_missing_meter(sample):
     hour = t.set_index("timestamp").loc[t0, "kwh"]
     assert hour > 0.8 * full.set_index("timestamp").loc[t0, "kwh"]   # interpolated, not a sudden drop
     assert not np.isnan(t.kwh).any()
+
+
+def test_meter_names_are_cleaned_and_capped(sample, write_csv):
+    d = recent(sample, 5)[["timestamp", "meter", "kwh"]].copy()
+    d["meter"] = d["meter"].map(lambda m: "<script>x</script>`" + m * 10)
+    out = load_csv(write_csv(d))
+    assert all("<" not in m and "`" not in m and len(m) <= 60 for m in out.meter.unique())
+
+
+def test_too_many_meters_is_refused(write_csv):
+    import core.data as cd
+    ts = pd.date_range("2026-01-01", periods=72, freq="h")
+    wide = pd.DataFrame({"timestamp": ts, **{f"m{i}": 1.0 for i in range(cd.MAX_METERS + 1)}})
+    with pytest.raises(DataError, match="limit"):
+        load_csv(write_csv(wide))
