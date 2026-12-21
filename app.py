@@ -12,6 +12,7 @@ import streamlit as st
 
 from core.agent import PROVIDERS, EnergyContext, ask, audit_report
 from core.data import DataError, generate_sample, load_csv, total_series
+from core.limits import RateLimiter
 from core.tariff import Tariff, bill, cost_frame
 
 st.set_page_config(page_title="WattWise · AI Energy Copilot", page_icon="⚡", layout="wide")
@@ -64,8 +65,40 @@ with st.sidebar:
     api_key = st.text_input("API key", value="", type="password",
                             placeholder="Using key from app secrets" if default_key else "Paste a key, or leave empty for offline mode")
     api_key = api_key or default_key
-    model = st.text_input("Model", PROVIDERS[provider]["model"])
+    owner_key_in_use = bool(default_key) and api_key == default_key
+    model = st.text_input("Model", PROVIDERS[provider]["model"], disabled=owner_key_in_use,
+                          help="Locked while the app's shared key is used. Paste your own key to choose a model.")
+    if owner_key_in_use:
+        model = PROVIDERS[provider]["model"]          # visitors can't switch the owner's key to a pricier model
     st.caption("🟢 LLM agent active" if api_key else "🟡 Offline mode: rule-based agent (add a key for the full LLM copilot)")
+
+
+# ------------------------------------------------------------------ usage limits
+# The owner's key (from app secrets) pays for every visitor's questions, so it is rationed.
+# A visitor's own key is never limited.
+SESSION_AI_LIMIT, SESSION_REPORT_LIMIT, APP_AI_LIMIT = 30, 5, 400     # per hour
+
+
+@st.cache_resource
+def app_limiter():
+    return RateLimiter(APP_AI_LIMIT)
+
+
+if "ai_limiter" not in st.session_state:
+    st.session_state.ai_limiter = RateLimiter(SESSION_AI_LIMIT)
+    st.session_state.report_limiter = RateLimiter(SESSION_REPORT_LIMIT)
+using_owner_key = owner_key_in_use
+
+
+def ai_key_for(limiter: RateLimiter):
+    """The key to use for this request, or None (offline mode) once the owner's quota is spent."""
+    if not api_key:
+        return None
+    if using_owner_key and not (limiter.allow() and app_limiter().allow()):
+        st.toast("Hourly AI limit reached for the shared key; answering in offline mode. "
+                 "Paste your own key in the sidebar to keep using the AI model.")
+        return None
+    return api_key
 
 
 # ------------------------------------------------------------------ data
@@ -184,7 +217,7 @@ with tab_copilot:
         with st.chat_message("assistant", avatar="⚡"):
             with st.spinner("Thinking, calling tools…"):
                 hist = [{"role": m["role"], "content": m["content"]} for m in st.session_state.chat]
-                ans, trace, mode = ask(ctx, q, hist, api_key, provider, model)
+                ans, trace, mode = ask(ctx, q, hist, ai_key_for(st.session_state.ai_limiter), provider, model)
             st.markdown(ans)
             if trace:
                 st.caption("Agent steps: " + " → ".join(f"`{t['tool']}`" for t in trace))
@@ -286,7 +319,7 @@ with tab_report:
     st.caption("One click: the AI writes a full energy-audit report from the analysis, ready to send to management.")
     if st.button("✍️ Generate audit report", type="primary"):
         with st.spinner("Writing report…"):
-            st.session_state.report = audit_report(ctx, api_key, provider, model)
+            st.session_state.report = audit_report(ctx, ai_key_for(st.session_state.report_limiter), provider, model)
     if st.session_state.get("report"):
         st.download_button("⬇️ Download (.md)", st.session_state.report, file_name="wattwise_energy_audit.md")
         with st.container(border=True):

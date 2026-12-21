@@ -67,6 +67,18 @@ values, bad files), the bill engine, waste detection, the forecast, every agent 
 against a scripted fake model (bad JSON, unknown tools, repeated calls, empty answers), and the Streamlit UI end to end.
 GitHub Actions runs them on every push.
 
+## Security
+- **API keys** live only in Streamlit Cloud *Secrets* (encrypted) or in a visitor's own session; they are never in the
+  code, the repo history, logs or the page. `.streamlit/secrets.toml` is git-ignored.
+- **Shared-key protection:** when the app's own key is used, each visitor gets 30 AI questions and 5 AI reports per hour,
+  and the whole app 400 AI calls per hour; after that it answers in offline mode. The model is locked to the default so
+  visitors can't switch the owner's key to a pricier model. A visitor's own key is not limited.
+- **Read-only agent:** every tool only reads the meter data; the AI cannot change, send or delete anything. Tool errors
+  go back to the model, and the prompt forbids figures no tool returned.
+- **Uploads** are processed in memory and never stored; files are capped at 25 MB, 2 million readings and 200 meters;
+  meter names are stripped of markup and capped at 60 characters; HTML is only rendered from escaped values.
+- **Dependencies** are pinned to major versions and checked with `pip-audit` (no known vulnerabilities as of Dec 2026).
+
 ## Use your own data
 Upload a CSV in the sidebar, either:
 - **long**: `timestamp, meter, kwh[, pf, temp_c]` (one row per meter per interval), or
