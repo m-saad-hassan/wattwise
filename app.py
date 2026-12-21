@@ -1,4 +1,8 @@
 """WattWise: Agentic AI energy copilot for smart buildings.  Run:  streamlit run app.py"""
+import hashlib
+import html
+import io
+import logging
 import os
 
 import pandas as pd
@@ -7,10 +11,11 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from core.agent import PROVIDERS, EnergyContext, ask, audit_report
-from core.data import generate_sample, load_csv, total_series
+from core.data import DataError, generate_sample, load_csv, total_series
 from core.tariff import Tariff, bill, cost_frame
 
 st.set_page_config(page_title="WattWise · AI Energy Copilot", page_icon="⚡", layout="wide")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
 st.markdown("""
 <style>
@@ -66,52 +71,89 @@ with st.sidebar:
 # ------------------------------------------------------------------ data
 @st.cache_data(show_spinner=False)
 def sample_data():
+    # Fixed end date so the sample's results (and the slides) never drift day to day.
     return generate_sample(days=120, end="2026-12-19")
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=20)
 def csv_data(file_bytes: bytes):
-    import io
-    return load_csv(io.BytesIO(file_bytes))
+    report = {}
+    return load_csv(io.BytesIO(file_bytes), report), report
 
 
+@st.cache_data(show_spinner=False, max_entries=20)
+def analyse(df: pd.DataFrame, peak: float, offpeak: float, pf_thr: float) -> dict:
+    """Waste scan + forecast, cached across all visitors for the same data and tariff."""
+    c = EnergyContext(df=df, tariff=Tariff(peak_rate=peak, offpeak_rate=offpeak, pf_threshold=pf_thr))
+    return {"waste": c.waste, "fc": c.fc, "fc_error": c.fc_error}
+
+
+quality = None
 if src == "Upload CSV" and uploaded is not None:
+    file_bytes = uploaded.getvalue()
     try:
-        df = csv_data(uploaded.getvalue())
-    except Exception as e:
-        st.error(f"Could not read the CSV: {e}")
+        df, quality = csv_data(file_bytes)
+    except DataError as e:
+        st.error(f"Could not use this file: {e}")
+        st.caption("Expected columns: timestamp, meter, kwh (optional pf, temp_c), or timestamp plus one kWh column per meter. "
+                   "See data/sample_meter_data.csv in the GitHub repo.")
         st.stop()
+    except Exception:
+        logging.exception("CSV load failed")
+        st.error("Could not read this file. Please check it is a CSV export of meter readings.")
+        st.stop()
+    data_id = hashlib.md5(file_bytes).hexdigest()
 else:
     if src == "Upload CSV":
         st.info("Upload a CSV to analyse your own building. Showing the sample building meanwhile.")
-    df = sample_data()
+    df, data_id = sample_data(), "sample"
+
+if quality:
+    with st.sidebar.expander("Data check", expanded=bool(quality.get("negative_readings") or quality.get("bad_timestamps"))):
+        st.write(f"{quality['meters']} meters · {quality['hours']:,} hours · {quality['start'][:10]} to {quality['end'][:10]}")
+        if quality.get("gaps_filled"):
+            st.write(f"Filled {quality['gaps_filled']:,} short gaps (≤6 h) by interpolation.")
+        if quality.get("hours_still_missing"):
+            st.write(f"{quality['hours_still_missing']:,} meter-hours missing (long outages), left out.")
+        if quality.get("negative_readings"):
+            st.warning(f"Ignored {quality['negative_readings']:,} negative kWh readings.")
+        if quality.get("bad_timestamps"):
+            st.warning(f"Ignored {quality['bad_timestamps']:,} rows with unreadable timestamps.")
 
 tariff = Tariff(peak_rate=peak, offpeak_rate=offpeak, pf_threshold=pf_thr)
-ctx_key = (src, uploaded.name if uploaded else "", peak, offpeak, pf_thr)
+ctx_key = (data_id, peak, offpeak, pf_thr)
 if st.session_state.get("ctx_key") != ctx_key:
-    st.session_state.ctx = EnergyContext(df=df, tariff=tariff)
-    st.session_state.ctx_key = ctx_key
+    with st.spinner("Analysing meters, training forecast model, scanning for waste…"):
+        res = analyse(df, peak, offpeak, pf_thr)
+    ctx = EnergyContext(df=df, tariff=tariff)
+    ctx._cache.update(waste=res["waste"], fc=res["fc"], fc_error=res["fc_error"])
+    if st.session_state.get("ctx_key") and st.session_state["ctx_key"][0] != data_id:
+        st.session_state.chat = []            # answers about other data would mislead
+    st.session_state.ctx, st.session_state.ctx_key = ctx, ctx_key
     st.session_state.pop("report", None)
 ctx: EnergyContext = st.session_state.ctx
 
 end = df.timestamp.max()
 st.markdown(f"""<div class="ww-hero"><h1>⚡ WattWise: AI Energy Copilot</h1>
-<p>{df.meter.nunique()} sub-meters · {df.timestamp.min():%d %b %Y} to {end:%d %b %Y} · forecasts demand, finds waste,
+<p>{df.meter.nunique()} sub-meters{" (sample hospital block)" if data_id == "sample" else ""} · {df.timestamp.min():%d %b %Y} to {end:%d %b %Y} · forecasts demand, finds waste,
 prices it in PKR and tells you what to fix first.</p></div>""", unsafe_allow_html=True)
 
-with st.spinner("Analysing meters, training forecast model, scanning for waste…"):
-    waste = ctx.waste
-    fc = ctx.fc
+waste, fc = ctx.waste, ctx.fc
 
 b30 = bill(df, tariff, start=end - pd.Timedelta(days=30))
 b_prev = bill(df, tariff, start=end - pd.Timedelta(days=60), end=end - pd.Timedelta(days=30))
 k1, k2, k3, k4, k5 = st.columns(5)
+has_prior_month = df.timestamp.min() <= end - pd.Timedelta(days=60)   # compare only full months
 k1.metric("Energy, last 30 days", f"{b30['total_kwh']:,.0f} kWh",
-          f"{(b30['total_kwh'] / max(b_prev['total_kwh'], 1) - 1) * 100:+.1f}% vs prior 30", delta_color="inverse")
+          f"{(b30['total_kwh'] / max(b_prev['total_kwh'], 1) - 1) * 100:+.1f}% vs prior 30" if has_prior_month else None,
+          delta_color="inverse")
 k2.metric("Bill, last 30 days", f"PKR {b30['total_cost_pkr'] / 1e6:.2f} M")
 k3.metric("Waste found", f"{len(waste['issues'])} issues")
 k4.metric("Saving / month", f"PKR {waste['total_monthly_saving_pkr'] / 1000:,.0f}K")
-k5.metric("Forecast accuracy", f"{100 - fc['mape']:.1f}%", f"MAPE {fc['mape']}%", delta_color="off")
+if fc is not None:
+    k5.metric("Forecast accuracy", f"{100 - fc['mape']:.1f}%", f"MAPE {fc['mape']}%", delta_color="off")
+else:
+    k5.metric("Forecast", "Needs 3 weeks", help=ctx.fc_error)
 
 tab_copilot, tab_overview, tab_waste, tab_fc, tab_report = st.tabs(
     ["🤖 Copilot", "📊 Overview", "🔎 Waste & Savings", "📈 Forecast", "📄 Audit Report"])
@@ -135,7 +177,7 @@ with tab_copilot:
             st.markdown(m["content"])
             if m.get("trace"):
                 st.caption("Agent steps: " + " → ".join(f"`{t['tool']}`" for t in m["trace"]))
-    q = st.chat_input("e.g. How much did HVAC cost us at night last week?") or clicked
+    q = (st.chat_input("e.g. How much did HVAC cost us at night last week?", max_chars=500) or clicked or "").strip()
     if q:
         with st.chat_message("user"):
             st.markdown(q)
@@ -187,7 +229,7 @@ with tab_waste:
     for i in waste["issues"]:
         with st.container(border=True):
             a, b_, c, d_ = st.columns([3, 1, 1, 1])
-            a.markdown(f"**{i['id']} · {i['meter']}**  \n<span class='ww-tag'>{labels[i['type']]}</span>"
+            a.markdown(f"**{i['id']} · {html.escape(i['meter'])}**  \n<span class='ww-tag'>{labels[i['type']]}</span>"
                        f"{i['days_affected']} days · last seen {i['last_seen'][:16]}", unsafe_allow_html=True)
             b_.metric("Saving / month", f"PKR {i['monthly_saving_pkr']:,}")
             c.metric("Fix cost", f"PKR {i['fix_cost_pkr']:,}")
@@ -212,29 +254,32 @@ with tab_waste:
 
 # ------------------------------------------------------------------ forecast
 with tab_fc:
-    hist = total_series(df).tail(24 * 14)
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=hist.timestamp, y=hist.kwh, name="Actual", line=dict(color=GREY)))
-    v = fc["validation"]
-    fig.add_trace(go.Scatter(x=v.timestamp, y=v.predicted, name=f"Back-test (MAPE {fc['mape']}%)",
-                             line=dict(color=AMBER, dash="dot")))
-    fig.add_trace(go.Scatter(x=fc["future"].timestamp, y=fc["future"].forecast_kwh, name="Forecast, next 7 days",
-                             line=dict(color=GREEN, width=3)))
-    fig.update_layout(title="Building demand: actual, back-test and 7-day forecast (hourly kWh)", height=430,
-                      margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=-0.15))
-    st.plotly_chart(fig, width="stretch")
-    fut = fc["future"].assign(meter="total", kwh=lambda x: x.forecast_kwh)
-    cf = cost_frame(fut, tariff)
-    daily = cf.groupby(cf.timestamp.dt.date).agg(kWh=("kwh", "sum"), Cost_PKR=("cost_pkr", "sum"),
-                                                 Peak_kW=("kwh", "max")).round(0).reset_index()
-    daily.columns = ["Day", "kWh", "Cost (PKR)", "Peak hour kW"]
-    c1, c2 = st.columns([2, 1])
-    c1.dataframe(daily, hide_index=True, width="stretch")
-    imp = pd.DataFrame(fc["importance"], columns=["feature", "importance"])
-    f2 = px.bar(imp, x="importance", y="feature", orientation="h", title="What drives demand (LightGBM)")
-    f2.update_layout(height=300, margin=dict(l=10, r=10, t=40, b=10), yaxis=dict(autorange="reversed"))
-    f2.update_traces(marker_color=GREEN)
-    c2.plotly_chart(f2, width="stretch")
+    if fc is None:
+        st.info(f"{ctx.fc_error} Upload a longer history to see the 7-day forecast.")
+    else:
+        hist = total_series(df).tail(24 * 14)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=hist.timestamp, y=hist.kwh, name="Actual", line=dict(color=GREY)))
+        v = fc["validation"]
+        fig.add_trace(go.Scatter(x=v.timestamp, y=v.predicted, name=f"Back-test (MAPE {fc['mape']}%)",
+                                 line=dict(color=AMBER, dash="dot")))
+        fig.add_trace(go.Scatter(x=fc["future"].timestamp, y=fc["future"].forecast_kwh, name="Forecast, next 7 days",
+                                 line=dict(color=GREEN, width=3)))
+        fig.update_layout(title="Building demand: actual, back-test and 7-day forecast (hourly kWh)", height=430,
+                          margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=-0.15))
+        st.plotly_chart(fig, width="stretch")
+        fut = fc["future"].assign(meter="total", kwh=lambda x: x.forecast_kwh)
+        cf = cost_frame(fut, tariff)
+        daily = cf.groupby(cf.timestamp.dt.date).agg(kWh=("kwh", "sum"), Cost_PKR=("cost_pkr", "sum"),
+                                                     Peak_kW=("kwh", "max")).round(0).reset_index()
+        daily.columns = ["Day", "kWh", "Cost (PKR)", "Peak hour kW"]
+        c1, c2 = st.columns([2, 1])
+        c1.dataframe(daily, hide_index=True, width="stretch")
+        imp = pd.DataFrame(fc["importance"], columns=["feature", "importance"])
+        f2 = px.bar(imp, x="importance", y="feature", orientation="h", title="What drives demand (LightGBM)")
+        f2.update_layout(height=300, margin=dict(l=10, r=10, t=40, b=10), yaxis=dict(autorange="reversed"))
+        f2.update_traces(marker_color=GREEN)
+        c2.plotly_chart(f2, width="stretch")
 
 # ------------------------------------------------------------------ report
 with tab_report:

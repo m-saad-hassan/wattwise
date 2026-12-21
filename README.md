@@ -22,7 +22,7 @@ unnoticed for weeks, and every week costs hundreds of thousands of rupees.
 | **📈 Forecast** | LightGBM with lag (24h, 48h, 168h), rolling, calendar and temperature features; recursive 7-day forecast; walk-forward back-test (MAPE ≈ 4% on the sample). |
 | **💰 Bill engine** | Time-of-use tariff (peak/off-peak by season), power-factor penalty, CO₂, all configurable. |
 | **📄 Audit report** | One click: the LLM writes a full energy-audit report (findings, action plan, payback table) from the analysis, downloadable as Markdown. |
-| **Offline mode** | With no API key, a rule-based planner answers the same questions, so the demo never fails. |
+| **Offline mode** | With no API key, or if the AI model fails, a rule-based planner answers the same questions, so the demo never fails. |
 
 ## Architecture
 ```
@@ -57,12 +57,24 @@ Optional: create `.streamlit/secrets.toml` with `GROQ_API_KEY = "gsk_..."` (free
 2. On share.streamlit.io → **Create app** → pick the repo, branch `main`, file `app.py`.
 3. **Advanced settings → Secrets**: `GROQ_API_KEY = "gsk_..."` → **Deploy**.
 
+## Tests
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+34 automated tests cover the CSV loader (long/wide formats, 15-minute data, time zones, gaps, negative and invalid
+values, bad files), the bill engine, waste detection, the forecast, every agent tool with odd arguments, the agent loop
+against a scripted fake model (bad JSON, unknown tools, repeated calls, empty answers), and the Streamlit UI end to end.
+GitHub Actions runs them on every push.
+
 ## Use your own data
 Upload a CSV in the sidebar, either:
 - **long**: `timestamp, meter, kwh[, pf, temp_c]` (one row per meter per interval), or
 - **wide**: `timestamp, <meter 1>, <meter 2>, …` (kWh per column).
 
-Any interval (15 min, 30 min) is resampled to hourly. At least 3 weeks of data are needed for the forecast.
+Any interval (15 min, 30 min) is resampled to hourly. Missing hours are never counted as zero use: gaps of up to
+6 hours are interpolated, longer outages are left out, and negative or invalid readings are dropped. The sidebar's
+**Data check** reports what was cleaned. At least 2 days are needed for the analysis and 3 weeks for the forecast.
 `data/sample_meter_data.csv` shows the format.
 
 ## Sample building

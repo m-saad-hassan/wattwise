@@ -1,7 +1,8 @@
-streamlit>=1.40
-pandas>=2.2
-numpy>=1.26
-lightgbm>=4.3
-scikit-learn>=1.4
-plotly>=5.20
-openai>=1.40
+# Tested with the versions in brackets; upper bounds guard against breaking major releases.
+streamlit>=1.50,<2        # 1.68
+pandas>=2.2,<4            # 3.0
+numpy>=1.26,<3            # 2.5
+lightgbm>=4.3,<5          # 4.7
+scikit-learn>=1.4,<2      # 1.9 (LightGBM's sklearn interface)
+plotly>=5.20,<8           # 7.2
+openai>=1.40,<4           # 3.7 (OpenAI-compatible client for Groq / Gemini / OpenAI)
