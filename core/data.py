@@ -84,32 +84,86 @@ def generate_sample(days: int = 120, end: str | None = None, seed: int = 7) -> p
     return df
 
 
-def load_csv(file) -> pd.DataFrame:
+MAX_GAP_HOURS = 6          # short meter outages are interpolated; longer ones stay missing
+
+
+class DataError(ValueError):
+    """A problem with an uploaded file, worded for the person who uploaded it."""
+
+
+def load_csv(file, report: dict | None = None) -> pd.DataFrame:
     """Load a user CSV in long format (timestamp, meter, kwh[, pf, temp_c]).
-    A wide CSV (timestamp + one column per meter) is also accepted."""
-    raw = pd.read_csv(file)
+
+    A wide CSV (timestamp + one column per meter) is also accepted. Any interval is
+    resampled to hourly. Missing hours stay missing (never counted as zero use);
+    gaps of up to MAX_GAP_HOURS are interpolated. Pass a dict as `report` to receive
+    a short data-quality summary.
+    """
+    rep = report if report is not None else {}
+    try:
+        raw = pd.read_csv(file)
+    except pd.errors.EmptyDataError:
+        raise DataError("The file is empty.")
+    except (pd.errors.ParserError, UnicodeDecodeError):
+        raise DataError("This doesn't look like a CSV file. Export the meter data as CSV and try again.")
     known = {"timestamp", "meter", "kwh", "pf", "temp_c"}
-    raw = raw.rename(columns={c: c.lower().strip() for c in raw.columns if c.lower().strip() in known})
+    raw = raw.rename(columns={c: str(c).lower().strip() for c in raw.columns if str(c).lower().strip() in known})
     if "timestamp" not in raw.columns:
-        raise ValueError("CSV needs a 'timestamp' column.")
+        raise DataError("The CSV needs a 'timestamp' column (date and time of each reading).")
     if not REQUIRED_COLS.issubset(raw.columns):
-        value_cols = [c for c in raw.columns if c not in ("timestamp", "pf", "temp_c")]
+        value_cols = [c for c in raw.columns if c not in ("timestamp", "pf", "temp_c", "meter")]
+        if not value_cols:
+            raise DataError("No meter columns found. Use columns timestamp, meter, kwh, or one kWh column per meter.")
         raw = raw.melt(id_vars=["timestamp"], value_vars=value_cols, var_name="meter", value_name="kwh")
-    raw["timestamp"] = pd.to_datetime(raw["timestamp"])
+    rep["rows_read"] = int(len(raw))
+
+    ts = pd.to_datetime(raw["timestamp"], errors="coerce", utc=False, format="mixed")
+    if getattr(ts.dt, "tz", None) is not None:          # keep local wall-clock time
+        ts = ts.dt.tz_localize(None)
+    raw["timestamp"] = ts
+    bad_ts = int(raw["timestamp"].isna().sum())
+    raw["meter"] = raw["meter"].astype(str).str.strip()
     raw["kwh"] = pd.to_numeric(raw["kwh"], errors="coerce")
-    if "pf" not in raw.columns:
-        raw["pf"] = np.nan
-    if "temp_c" not in raw.columns:
-        raw["temp_c"] = np.nan
-    raw = raw.dropna(subset=["kwh"])
-    # resample to hourly per meter
-    out = (raw.set_index("timestamp").groupby("meter")
-              .resample("h").agg({"kwh": "sum", "pf": "mean", "temp_c": "mean"})
-              .reset_index())
-    return out[["timestamp", "meter", "kwh", "pf", "temp_c"]]
+    negative = int((raw["kwh"] < 0).sum())
+    raw.loc[raw["kwh"] < 0, "kwh"] = np.nan                 # a meter can't use negative energy
+    for col in ("pf", "temp_c"):
+        raw[col] = pd.to_numeric(raw[col], errors="coerce") if col in raw.columns else np.nan
+    raw.loc[(raw["pf"] <= 0) | (raw["pf"] > 1), "pf"] = np.nan
+    raw = raw.dropna(subset=["timestamp", "kwh"])
+    if raw.empty:
+        raise DataError("No usable rows: check that timestamps are dates and kWh values are numbers.")
+    rep.update(bad_timestamps=bad_ts, negative_readings=negative)
+
+    # resample to hourly per meter; min_count=1 keeps a missing hour missing instead of 0
+    hourly = (raw.set_index("timestamp").groupby("meter")
+                 .resample("h").agg({"kwh": lambda x: x.sum(min_count=1), "pf": "mean", "temp_c": "mean"}))
+    hourly = hourly.reset_index()
+    missing_before = int(hourly["kwh"].isna().sum())
+    hourly["kwh"] = (hourly.groupby("meter")["kwh"]
+                     .transform(lambda s: s.interpolate(limit=MAX_GAP_HOURS, limit_area="inside")))
+    filled = missing_before - int(hourly["kwh"].isna().sum())
+    hourly = hourly.dropna(subset=["kwh"])
+    rep.update(meters=int(hourly["meter"].nunique()), hours=int(hourly["timestamp"].nunique()),
+               gaps_filled=int(filled), hours_still_missing=int(missing_before - filled),
+               start=str(hourly["timestamp"].min()), end=str(hourly["timestamp"].max()))
+    if hourly["timestamp"].nunique() < 48:
+        raise DataError("Need at least 2 days of readings to analyse a building.")
+    return hourly[["timestamp", "meter", "kwh", "pf", "temp_c"]].sort_values(["meter", "timestamp"]).reset_index(drop=True)
 
 
 def total_series(df: pd.DataFrame) -> pd.DataFrame:
-    """Building-level hourly total (main incomer)."""
-    t = df.groupby("timestamp").agg(kwh=("kwh", "sum"), temp_c=("temp_c", "mean")).reset_index()
+    """Building-level hourly total (main incomer).
+
+    An hour where any meter has no reading would look like a sudden drop, so it is
+    left missing and filled by interpolation (up to a day); longer gaps are dropped.
+    """
+    n_meters = df["meter"].nunique()
+    g = df.groupby("timestamp")
+    t = pd.DataFrame({"kwh": g["kwh"].sum(min_count=1).where(g["kwh"].count() == n_meters),
+                      "temp_c": g["temp_c"].mean()})
+    full = pd.date_range(t.index.min(), t.index.max(), freq="h")
+    t = t.reindex(full)
+    t["kwh"] = t["kwh"].interpolate(limit=24, limit_area="inside")
+    t["temp_c"] = t["temp_c"].interpolate(limit_area="inside")
+    t = t.dropna(subset=["kwh"]).rename_axis("timestamp").reset_index()
     return t

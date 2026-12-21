@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import lightgbm as lgb
 
+MIN_HOURS = 24 * 21          # 3 weeks: enough for the one-week lag plus a one-week back-test
 FEATURES = ["hour", "dow", "is_sunday", "month", "temp_c", "lag_24", "lag_48", "lag_168", "roll_24", "roll_168"]
 
 
@@ -60,7 +61,8 @@ def _future_temp(series: pd.DataFrame, future_ts: pd.DatetimeIndex) -> np.ndarra
     by_hour = last.groupby(last.timestamp.dt.hour)["temp_c"].mean()
     if by_hour.isna().all():
         return np.full(len(future_ts), 20.0)
-    return future_ts.hour.map(by_hour).values.astype(float)
+    temps = future_ts.hour.map(by_hour).values.astype(float)
+    return np.where(np.isnan(temps), np.nanmean(temps) if not np.isnan(temps).all() else 20.0, temps)
 
 
 def forecast(series: pd.DataFrame, horizon_hours: int = 168, holdout_hours: int = 168) -> dict:
@@ -69,16 +71,19 @@ def forecast(series: pd.DataFrame, horizon_hours: int = 168, holdout_hours: int 
     Returns validation MAPE (walk-forward on the last `holdout_hours`), the fitted history,
     and a future forecast of `horizon_hours`.
     """
-    series = series.sort_values("timestamp").reset_index(drop=True)
-    if len(series) < 24 * 21:
-        raise ValueError("Need at least 3 weeks of hourly data to forecast.")
+    series = series.sort_values("timestamp").drop_duplicates("timestamp")
+    # put every hour on the grid so lag features always mean "same hour yesterday / last week"
+    series = series.set_index("timestamp").asfreq("h").rename_axis("timestamp").reset_index()
+    if series["kwh"].notna().sum() < MIN_HOURS:
+        raise ValueError(f"The forecast needs at least {MIN_HOURS // 24} days of hourly data.")
     # --- validation: train on everything before the holdout, forecast it recursively
     train_part = series.iloc[:-holdout_hours]
     test_part = series.iloc[-holdout_hours:]
     m_val = _train(build_features(train_part))
     val_pred = _recursive(m_val, train_part, pd.DatetimeIndex(test_part.timestamp), test_part.temp_c.values)
     actual = test_part.kwh.values
-    mape = float(np.mean(np.abs(actual - val_pred) / np.maximum(actual, 1e-6)) * 100)
+    ok = ~np.isnan(actual) & (actual > 0)
+    mape = float(np.mean(np.abs(actual[ok] - val_pred[ok]) / actual[ok]) * 100) if ok.any() else float("nan")
     # --- final model on all data, forecast forward
     model = _train(build_features(series))
     last_ts = series.timestamp.iloc[-1]

@@ -6,6 +6,7 @@ Without an API key it falls back to an offline rule-based planner so the demo ne
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 
 import pandas as pd
@@ -14,6 +15,8 @@ from .anomalies import detect
 from .data import total_series
 from .forecast import forecast
 from .tariff import Tariff, bill, cost_frame
+
+log = logging.getLogger("wattwise.agent")
 
 PROVIDERS = {
     "Groq (free tier)": {"base_url": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-120b"},
@@ -46,9 +49,19 @@ class EnergyContext:
 
     @property
     def fc(self):
+        """Forecast result, or None when the data is too short (see fc_error)."""
         if "fc" not in self._cache:
-            self._cache["fc"] = forecast(total_series(self.df))
+            try:
+                self._cache["fc"] = forecast(total_series(self.df))
+                self._cache["fc_error"] = None
+            except ValueError as e:
+                self._cache["fc"], self._cache["fc_error"] = None, str(e)
         return self._cache["fc"]
+
+    @property
+    def fc_error(self):
+        _ = self.fc
+        return self._cache.get("fc_error")
 
 
 # ---------------------------------------------------------------- tools
@@ -67,7 +80,10 @@ def tool_bill(ctx: EnergyContext, start_date: str, end_date: str) -> dict:
 
 def tool_consumption(ctx: EnergyContext, days: int = 7, meter: str | None = None, group_by: str = "day") -> dict:
     df = ctx.df
-    d = df[df.timestamp > df.timestamp.max() - pd.Timedelta(days=int(days))]
+    days = max(1, min(int(days), 365))
+    if group_by not in ("day", "meter", "hour_of_day"):
+        group_by = "day"
+    d = df[df.timestamp > df.timestamp.max() - pd.Timedelta(days=days)]
     if meter:
         match = [m for m in d.meter.unique() if meter.lower() in m.lower()]
         if not match:
@@ -77,12 +93,12 @@ def tool_consumption(ctx: EnergyContext, days: int = 7, meter: str | None = None
     if group_by == "meter":
         g = d.groupby("meter").agg(kwh=("kwh", "sum"), cost_pkr=("cost_pkr", "sum"))
     elif group_by == "hour_of_day":
-        g = d.groupby(d.timestamp.dt.hour).agg(avg_kwh=("kwh", "sum")) / max(int(days), 1)
+        g = d.groupby(d.timestamp.dt.hour).agg(avg_kwh=("kwh", "sum")) / days
     else:
         g = d.groupby(d.timestamp.dt.date).agg(kwh=("kwh", "sum"), cost_pkr=("cost_pkr", "sum"))
     g = g.round(1)
     g.index = g.index.astype(str)
-    return {"days": int(days), "meter": meter or "all", "group_by": group_by,
+    return {"days": days, "meter": meter or "all", "group_by": group_by,
             "total_kwh": round(float(d.kwh.sum()), 1), "total_cost_pkr": round(float(d.cost_pkr.sum())),
             "rows": g.reset_index().to_dict(orient="records")}
 
@@ -94,7 +110,10 @@ def tool_waste(ctx: EnergyContext) -> dict:
 
 def tool_forecast(ctx: EnergyContext, days: int = 7) -> dict:
     f = ctx.fc
-    fut = f["future"].head(int(days) * 24).copy()
+    if f is None:
+        return {"error": ctx.fc_error or "Forecast unavailable for this data."}
+    days = max(1, min(int(days), 7))
+    fut = f["future"].head(days * 24).copy()
     fut["meter"] = "total"
     fut["kwh"] = fut["forecast_kwh"]
     c = cost_frame(fut, ctx.tariff)
@@ -102,7 +121,7 @@ def tool_forecast(ctx: EnergyContext, days: int = 7) -> dict:
     daily.index = daily.index.astype(str)
     peak_row = fut.loc[fut.forecast_kwh.idxmax()]
     return {"model": "LightGBM, recursive, lag + calendar + temperature features",
-            "validation_mape_percent": f["mape"], "days": int(days),
+            "validation_mape_percent": f["mape"], "days": days,
             "total_kwh": round(float(fut.kwh.sum())), "total_cost_pkr": round(float(c.cost_pkr.sum())),
             "peak_hour": str(peak_row.timestamp), "peak_kw": round(float(peak_row.forecast_kwh), 1),
             "daily": daily.reset_index().to_dict(orient="records")}
@@ -132,38 +151,62 @@ def tool_schemas() -> list:
     return out
 
 
-def run_tool(ctx: EnergyContext, name: str, args: dict) -> dict:
-    fn = TOOLS[name][0]
+def run_tool(ctx: EnergyContext, name: str, args) -> dict:
+    """Run one tool. Every failure comes back as {"error": ...} so the model can correct itself."""
+    if name not in TOOLS:
+        return {"error": f"Unknown tool '{name}'. Available: {', '.join(TOOLS)}"}
+    fn, _, props = TOOLS[name]
+    if not isinstance(args, dict):
+        return {"error": "Tool arguments must be a JSON object."}
+    args = {k: v for k, v in args.items() if k in props}      # ignore arguments the tool doesn't take
     try:
-        return fn(ctx, **(args or {}))
-    except Exception as e:  # surface tool errors to the model instead of crashing
+        return fn(ctx, **args)
+    except Exception as e:
+        log.warning("tool %s failed: %s", name, e)
         return {"error": str(e)}
 
 
 # ---------------------------------------------------------------- LLM agent
-def ask_llm(ctx: EnergyContext, question: str, history: list, api_key: str, provider: str,
-            model: str | None = None, max_steps: int = 6) -> tuple[str, list]:
+def _client(api_key: str, provider: str):
     from openai import OpenAI
+    return OpenAI(api_key=api_key, base_url=PROVIDERS[provider]["base_url"], timeout=60, max_retries=1)
 
-    cfg = PROVIDERS[provider]
-    client = OpenAI(api_key=api_key, base_url=cfg["base_url"])
+
+def ask_llm(ctx: EnergyContext, question: str, history: list, api_key: str, provider: str,
+            model: str | None = None, max_steps: int = 5) -> tuple[str, list]:
+    client = _client(api_key, provider)
+    model = model or PROVIDERS[provider]["model"]
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history[-8:] + [{"role": "user", "content": question}]
-    trace = []
-    for _ in range(max_steps):
-        resp = client.chat.completions.create(model=model or cfg["model"], messages=messages,
-                                              tools=tool_schemas(), tool_choice="auto", temperature=0.2)
+    trace, seen = [], {}
+    for step in range(max_steps + 1):
+        final = step == max_steps          # last round: no more tools, the model must answer
+        resp = client.chat.completions.create(
+            model=model, messages=messages, temperature=0.2,
+            **({} if final else {"tools": tool_schemas(), "tool_choice": "auto"}))
         msg = resp.choices[0].message
-        if not msg.tool_calls:
-            return msg.content or "", trace
+        if final or not msg.tool_calls:
+            answer = (msg.content or "").strip()
+            if not answer:
+                raise RuntimeError("empty answer from model")
+            return answer, trace
         messages.append({"role": "assistant", "content": msg.content or "",
                          "tool_calls": [tc.model_dump() for tc in msg.tool_calls]})
         for tc in msg.tool_calls:
-            args = json.loads(tc.function.arguments or "{}")
-            result = run_tool(ctx, tc.function.name, args)
-            trace.append({"tool": tc.function.name, "args": args})
+            name, raw = tc.function.name, tc.function.arguments or "{}"
+            try:
+                args = json.loads(raw)
+            except json.JSONDecodeError:
+                args, result = None, {"error": f"Arguments were not valid JSON: {raw[:200]}"}
+            if args is not None:
+                key = (name, json.dumps(args, sort_keys=True))
+                if key in seen:                      # same call twice: reuse, don't recompute
+                    result = seen[key]
+                else:
+                    result = seen[key] = run_tool(ctx, name, args)
+                    trace.append({"tool": name, "args": args})
             messages.append({"role": "tool", "tool_call_id": tc.id,
                              "content": json.dumps(result, default=str)[:12000]})
-    return "I gathered the data but ran out of steps; please ask a narrower question.", trace
+    raise RuntimeError("agent loop ended without an answer")
 
 
 # ---------------------------------------------------------------- offline fallback
@@ -176,6 +219,8 @@ def ask_offline(ctx: EnergyContext, question: str) -> tuple[str, list]:
     trace = []
     if any(k in q for k in ("forecast", "next week", "predict", "tomorrow", "coming")):
         r = tool_forecast(ctx, 7); trace.append({"tool": "forecast_demand", "args": {"days": 7}})
+        if "error" in r:
+            return f"I can't forecast this data yet: {r['error']}", trace
         return (f"**Next 7 days:** about **{r['total_kwh']:,} kWh**, costing roughly **{_pkr(r['total_cost_pkr'])}**.\n\n"
                 f"- Highest demand expected at {r['peak_hour']} (~{r['peak_kw']} kW)\n"
                 f"- Model: {r['model']}; validation error (MAPE) {r['validation_mape_percent']}%\n"
@@ -207,8 +252,9 @@ def ask(ctx: EnergyContext, question: str, history: list, api_key: str | None, p
             ans, trace = ask_llm(ctx, question, history, api_key, provider, model)
             return ans, trace, "llm"
         except Exception as e:
+            log.warning("LLM call failed (%s): %s", provider, e)
             ans, trace = ask_offline(ctx, question)
-            return ans + f"\n\n_(LLM unavailable: {type(e).__name__}; answered in offline mode.)_", trace, "offline"
+            return ans + f"\n\n_(AI model unavailable: {type(e).__name__}; answered in offline mode.)_", trace, "offline"
     ans, trace = ask_offline(ctx, question)
     return ans, trace, "offline"
 
@@ -233,15 +279,15 @@ def audit_report(ctx: EnergyContext, api_key: str | None, provider: str, model: 
     data = audit_data(ctx)
     if api_key:
         try:
-            from openai import OpenAI
-            cfg = PROVIDERS[provider]
-            client = OpenAI(api_key=api_key, base_url=cfg["base_url"])
-            r = client.chat.completions.create(model=model or cfg["model"], temperature=0.3, messages=[
-                {"role": "system", "content": "You are a certified energy auditor in Pakistan."},
-                {"role": "user", "content": REPORT_PROMPT + json.dumps(data, default=str)}])
-            return r.choices[0].message.content
-        except Exception:
-            pass
+            r = _client(api_key, provider).chat.completions.create(
+                model=model or PROVIDERS[provider]["model"], temperature=0.3, messages=[
+                    {"role": "system", "content": "You are a certified energy auditor in Pakistan."},
+                    {"role": "user", "content": REPORT_PROMPT + json.dumps(data, default=str)}])
+            text = (r.choices[0].message.content or "").strip()
+            if text:
+                return text
+        except Exception as e:
+            log.warning("LLM report failed: %s", e)
     return _template_report(data)
 
 
@@ -271,8 +317,9 @@ def _template_report(d: dict) -> str:
     for n, i in enumerate(w["issues"], 1):
         md.append(f"| {n} | {i['action']} | {_pkr(i['fix_cost_pkr'])} | {_pkr(i['monthly_saving_pkr'])} | {i['payback_months']} |")
     md += ["", "## 5. Next 7 days",
-           f"Forecast: **{f['total_kwh']:,} kWh**, about **{_pkr(f['total_cost_pkr'])}**; peak around {f['peak_hour']} "
-           f"(~{f['peak_kw']} kW). Model validation MAPE: {f['validation_mape_percent']}%.",
+           (f"Forecast: **{f['total_kwh']:,} kWh**, about **{_pkr(f['total_cost_pkr'])}**; peak around {f['peak_hour']} "
+            f"(~{f['peak_kw']} kW). Model validation MAPE: {f['validation_mape_percent']}%."
+            if "error" not in f else f"Not available: {f['error']}"),
            "", "## 6. Assumptions",
            "Tariff rates, power-factor penalty and fix costs are editable assumptions in the app sidebar; "
            "replace them with figures from the building's latest bill and vendor quotations."]

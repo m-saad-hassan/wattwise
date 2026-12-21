@@ -6,6 +6,8 @@ import pandas as pd
 
 from .tariff import Tariff, cost_frame
 
+MIN_ISSUE_KWH = 50     # an event group must waste at least this much in the window to be reported
+
 # Typical corrective actions, with indicative one-off cost in PKR (editable assumptions).
 ACTIONS = {
     "after_hours": ("Re-enable the BMS/EMS night schedule (setback 22:00-06:00) and audit manual overrides.", 25_000),
@@ -70,7 +72,7 @@ def detect(df: pd.DataFrame, tariff: Tariff, analysis_days: int = 30) -> dict:
         for (meter, pattern), g in runs.groupby(["meter", "pattern"]):
             days_seen = g.start.dt.normalize().nunique()
             ex_kwh, ex_pkr = float(g.excess_kwh.sum()), float(g.excess_pkr.sum())
-            if ex_kwh < 20:
+            if ex_kwh < MIN_ISSUE_KWH:          # too small to be worth a technician's visit
                 continue
             monthly = ex_pkr * 30 / analysis_days
             action, fix_cost = ACTIONS[pattern]
