@@ -85,6 +85,9 @@ def generate_sample(days: int = 120, end: str | None = None, seed: int = 7) -> p
 
 
 MAX_GAP_HOURS = 6          # short meter outages are interpolated; longer ones stay missing
+MAX_ROWS = 2_000_000       # guards the free server's memory against oversized uploads
+MAX_METERS = 200
+MAX_NAME_LEN = 60
 
 
 class DataError(ValueError):
@@ -115,6 +118,8 @@ def load_csv(file, report: dict | None = None) -> pd.DataFrame:
         if not value_cols:
             raise DataError("No meter columns found. Use columns timestamp, meter, kwh, or one kWh column per meter.")
         raw = raw.melt(id_vars=["timestamp"], value_vars=value_cols, var_name="meter", value_name="kwh")
+    if len(raw) > MAX_ROWS:
+        raise DataError(f"The file has {len(raw):,} readings; the limit is {MAX_ROWS:,}. Upload a shorter period.")
     rep["rows_read"] = int(len(raw))
 
     ts = pd.to_datetime(raw["timestamp"], errors="coerce", utc=False, format="mixed")
@@ -122,7 +127,11 @@ def load_csv(file, report: dict | None = None) -> pd.DataFrame:
         ts = ts.dt.tz_localize(None)
     raw["timestamp"] = ts
     bad_ts = int(raw["timestamp"].isna().sum())
-    raw["meter"] = raw["meter"].astype(str).str.strip()
+    # meter names are shown on screen and sent to the AI model: keep them short and printable
+    raw["meter"] = (raw["meter"].astype(str).str.replace(r"[\x00-\x1f\x7f<>`]", "", regex=True)
+                    .str.strip().str.slice(0, MAX_NAME_LEN))
+    if raw["meter"].nunique() > MAX_METERS:
+        raise DataError(f"Found {raw['meter'].nunique():,} meters; the limit is {MAX_METERS}.")
     raw["kwh"] = pd.to_numeric(raw["kwh"], errors="coerce")
     negative = int((raw["kwh"] < 0).sum())
     raw.loc[raw["kwh"] < 0, "kwh"] = np.nan                 # a meter can't use negative energy
