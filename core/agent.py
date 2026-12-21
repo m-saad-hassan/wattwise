@@ -16,7 +16,7 @@ from .forecast import forecast
 from .tariff import Tariff, bill, cost_frame
 
 PROVIDERS = {
-    "Groq (free tier)": {"base_url": "https://api.groq.com/openai/v1", "model": "llama-3.3-70b-versatile"},
+    "Groq (free tier)": {"base_url": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-120b"},
     "Google Gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai/", "model": "gemini-2.5-flash"},
     "OpenAI": {"base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
 }
