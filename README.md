@@ -17,7 +17,7 @@ unnoticed for weeks, and every week costs hundreds of thousands of rupees.
 ## What it does
 | Feature | How |
 |---|---|
-| **🤖 Copilot chat** | LLM agent (Groq Llama 3.3 / Gemini / OpenAI) with 5 function-calling tools; it decides which analysis to run, calls it, and answers with evidence. Shows its tool steps. |
+| **🤖 Copilot chat** | LLM agent (Groq GPT-OSS 120B / Gemini / OpenAI) with 5 function-calling tools; it decides which analysis to run, calls it, and answers with evidence. Shows its tool steps. |
 | **🔎 Waste & savings** | Learns each meter's normal baseline (meter × day-type × hour), flags excess hours, groups them into events and classifies: after-hours, weekend, spike, daytime, low power factor. Each issue gets a cost, a fix, a one-off cost and a payback period. |
 | **📈 Forecast** | LightGBM with lag (24h, 48h, 168h), rolling, calendar and temperature features; recursive 7-day forecast; walk-forward back-test (MAPE ≈ 4% on the sample). |
 | **💰 Bill engine** | Time-of-use tariff (peak/off-peak by season), power-factor penalty, CO₂, all configurable. |
@@ -75,7 +75,7 @@ Tariff rates (PKR 58 peak / 49 off-peak), the power-factor penalty rule and the 
 editable in the sidebar. Replace them with figures from the building's latest bill and vendor quotations.
 
 ## Tech stack
-Python · Streamlit · LightGBM · pandas · NumPy · Plotly · OpenAI-compatible SDK (Groq Llama 3.3 70B, Google Gemini, OpenAI) · LLM function calling
+Python · Streamlit · LightGBM · pandas · NumPy · Plotly · OpenAI-compatible SDK (Groq GPT-OSS 120B, Google Gemini, OpenAI) · LLM function calling
 
 ## Team
 | Role | Name |
