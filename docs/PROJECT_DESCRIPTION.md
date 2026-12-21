@@ -14,7 +14,7 @@ WattWise's objective is to turn raw smart-meter data into answers a facility man
 - **One-click audit report (generative AI).** The LLM writes a complete energy-audit report (summary, bill by meter, findings, action plan with payback, outlook), which the manager downloads and sends to finance.
 
 ## Technical details
-- **Agent:** OpenAI-compatible function calling with five tools (building overview, bill, consumption, find waste, forecast demand). Default model: Llama 3.3 70B on Groq; Google Gemini and OpenAI also work. The system prompt forbids invented figures, so every number comes from a tool result. With no API key, a rule-based planner answers the same questions, so the app never breaks during a demo.
+- **Agent:** OpenAI-compatible function calling with five tools (building overview, bill, consumption, find waste, forecast demand). Default model: GPT-OSS 120B on Groq; Google Gemini and OpenAI also work. The system prompt forbids invented figures, so every number comes from a tool result. With no API key, a rule-based planner answers the same questions, so the app never breaks during a demo.
 - **Analytics:** pandas baselines (median per meter × day type × hour), event grouping and classification, time-of-use billing with seasonal peak windows and a power-factor penalty, CO2 estimates.
 - **Forecasting:** LightGBM, recursive day-by-day prediction, walk-forward back-test on the last 7 days.
 - **App:** Streamlit and Plotly, deployed free on Streamlit Community Cloud. Accepts CSV exports from any EMS, in long or wide format and at any interval (resampled to hourly).
